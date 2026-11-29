@@ -1,0 +1,4 @@
+{"id": "smoke-test-01", "text": "熟悉Java开发", "entities": [{"type": "K", "start": 2, "end": 6, "text": "Java"}]}
+{"id": "smoke-test-02", "text": "负责模型评估", "entities": [{"type": "S", "start": 2, "end": 6, "text": "模型评估"}]}
+{"id": "smoke-test-03", "text": "需要团队合作", "entities": [{"type": "T", "start": 2, "end": 6, "text": "团队合作"}]}
+{"id": "smoke-test-04", "text": "需要日语交流", "entities": [{"type": "L", "start": 2, "end": 4, "text": "日语"}]}

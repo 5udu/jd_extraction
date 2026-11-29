@@ -1,0 +1,4 @@
+{"id": "smoke-dev-01", "text": "使用PyTorch完成项目", "entities": [{"type": "K", "start": 2, "end": 9, "text": "PyTorch"}]}
+{"id": "smoke-dev-02", "text": "熟悉标注数据", "entities": [{"type": "S", "start": 2, "end": 6, "text": "标注数据"}]}
+{"id": "smoke-dev-03", "text": "要求善于沟通协作", "entities": [{"type": "T", "start": 4, "end": 8, "text": "沟通协作"}]}
+{"id": "smoke-dev-04", "text": "阅读英文文档", "entities": [{"type": "L", "start": 2, "end": 4, "text": "英文"}]}

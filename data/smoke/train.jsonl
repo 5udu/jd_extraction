@@ -1,0 +1,8 @@
+{"id": "smoke-train-01", "text": "掌握Python编程", "entities": [{"type": "K", "start": 2, "end": 8, "text": "Python"}]}
+{"id": "smoke-train-02", "text": "能够完成数据清洗", "entities": [{"type": "S", "start": 4, "end": 8, "text": "数据清洗"}]}
+{"id": "smoke-train-03", "text": "具备沟通能力", "entities": [{"type": "T", "start": 2, "end": 6, "text": "沟通能力"}]}
+{"id": "smoke-train-04", "text": "能够阅读英语资料", "entities": [{"type": "L", "start": 4, "end": 6, "text": "英语"}]}
+{"id": "smoke-train-05", "text": "熟悉机器学习方法", "entities": [{"type": "K", "start": 2, "end": 6, "text": "机器学习"}]}
+{"id": "smoke-train-06", "text": "承担模型训练工作", "entities": [{"type": "S", "start": 2, "end": 6, "text": "模型训练"}]}
+{"id": "smoke-train-07", "text": "具备团队协作能力", "entities": [{"type": "T", "start": 2, "end": 6, "text": "团队协作"}]}
+{"id": "smoke-train-08", "text": "掌握普通话交流", "entities": [{"type": "L", "start": 2, "end": 5, "text": "普通话"}]}
