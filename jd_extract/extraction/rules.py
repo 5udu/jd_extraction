@@ -64,6 +64,7 @@ QUALIFICATION_HEADING = re.compile(
 )
 DUTIES_HEADING = re.compile(r"^\s*(?:岗位职责|工作职责|工作内容|职责|主要工作|你将负责|岗位介绍)")
 PREFERENCE_HEADING = re.compile(r"^\s*(?:加分项|优先条件|优先考虑)")
+SENTENCE_PATTERN = re.compile(r"[^。！？；;\r\n]+")
 
 
 def _number(value):
@@ -253,7 +254,7 @@ def extract_business(text: str, model_entities: list[dict] | tuple = ()) -> dict
     """
     business, requirements, clauses = [], [], []
     section = "unspecified"
-    for sentence in re.finditer(r"[^。！？；;\r\n]+", text):
+    for sentence in SENTENCE_PATTERN.finditer(text):
         sentence_text = sentence[0]
         if QUALIFICATION_HEADING.match(sentence_text):
             section = "required"
@@ -285,3 +286,26 @@ def extract_business(text: str, model_entities: list[dict] | tuple = ()) -> dict
         if condition is not None:
             requirements.append(condition)
     return validate_result(text, {"entities": entities, "requirements": requirements})
+
+
+def correct_known_skill_types(text: str, result: dict) -> tuple[dict, list[dict]]:
+    """将与业务词表区间完全一致的 S 实体改为 K，并记录类型变化。
+
+    Args:
+        text: 原始岗位文本。
+        result: 已抽取的实体和条件。
+
+    Returns:
+        校正并验证后的结果，以及带区间和原类型的校正记录。
+    """
+    original = validate_result(text, result)
+    knowledge = {(span["start"], span["end"]) for span in extract_business(text)["entities"]
+                 if span["type"] == "K"}
+    entities, changes = [], []
+    for span in original["entities"]:
+        if span["type"] == "S" and (span["start"], span["end"]) in knowledge:
+            changes.append({"start": span["start"], "end": span["end"], "from": "S", "to": "K"})
+            entities.append({**span, "type": "K"})
+        else:
+            entities.append(span)
+    return validate_result(text, {"entities": entities, "requirements": original["requirements"]}), changes

@@ -1,4 +1,4 @@
-"""训练和验证两种共享数据与预算的模型头。"""
+"""训练和验证线性头、CRF 头或两者。"""
 
 import hashlib
 import json
@@ -80,8 +80,8 @@ def train_experiment(dataset_dir: str | Path, output_dir: str | Path, *, device:
                      smoke: bool = False, backbone: str | Path | None = None,
                      epochs: int | None = None, batch_size: int | None = None,
                      freeze_layers: int = 0, seed: int = SEED, learning_rate: float = 2e-5,
-                     diagnose_test: bool = False) -> dict:
-    """训练并按验证集实体 F1 选择分类头。
+                     diagnose_test: bool = False, head: str = "both") -> dict:
+    """训练指定分类头并按验证集实体 F1 选择检查点。
 
     Args:
         dataset_dir: 已准备的数据集目录；冒烟训练使用仓库内的小样本。
@@ -95,6 +95,7 @@ def train_experiment(dataset_dir: str | Path, output_dir: str | Path, *, device:
         seed: 训练随机种子。
         learning_rate: AdamW 初始学习率。
         diagnose_test: 是否显式对历史诊断集运行评估。
+        head: 训练的分类头，支持 both、linear 和 crf。
 
     Returns:
         包含配置、验证指标、模型选择和可选诊断结果的实验记录。
@@ -115,6 +116,9 @@ def train_experiment(dataset_dir: str | Path, output_dir: str | Path, *, device:
         raise ValueError("epochs, batch_size and learning_rate must be positive and finite")
     if type(seed) is not int or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
+    if head not in ("both", "linear", "crf"):
+        raise ValueError("head must be both, linear or crf")
+    heads = ("linear", "crf") if head == "both" else (head,)
     output = Path(output_dir)
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError(f"Output directory is not empty: {output}. Choose a new output directory.")
@@ -158,7 +162,7 @@ def train_experiment(dataset_dir: str | Path, output_dir: str | Path, *, device:
               "windows": {key: len(windows) for key, windows in indices.items()}, "models": {}}
 
     lengths = [len(window.input_ids) for window in indices["train"]]
-    for head in ("linear", "crf"):
+    for head in heads:
         _seed(seed, selected_device)
         encoder = AutoModel.from_pretrained(backbone, config=config, add_pooling_layer=False, **source_options)
         model = _Tagger(encoder, head).to(selected_device)
@@ -208,13 +212,13 @@ def train_experiment(dataset_dir: str | Path, output_dir: str | Path, *, device:
         result["models"][head] = {"selected_epoch": best["epoch"], "dev": best["dev"], "history": history}
         del optimizer, scheduler, model, encoder
 
-    selected = max(("linear", "crf"), key=lambda head: result["models"][head]["dev"]["f1"])
+    selected = max(heads, key=lambda head: result["models"][head]["dev"]["f1"])
     result["selected"] = selected
     result["model_dir"] = str((output / selected).resolve())
     _write_json(output / "selected_model.json", {"head": selected, "model_dir": selected})
     # 历史诊断集不能参与模型选择；仅在显式启用时运行。
     if diagnose_test:
-        for head in ("linear", "crf"):
+        for head in heads:
             model, tokenizer, _ = _load_checkpoint(output / head, selected_device)
             test, predictions = _evaluate(model, splits["test"], indices["test"], tokenizer, batch_size, selected_device)
             result["models"][head]["test"] = test

@@ -4,8 +4,24 @@ import pytest
 
 from jd_extract.documents import read_documents
 from jd_extract.evaluation import score_predictions
-from jd_extract.rules import extract_business
+from jd_extract.rules import correct_known_skill_types, extract_business
 from jd_extract.schema import make_span, validate_result
+
+
+def test_skill_type_correction_requires_exact_span_and_keeps_requirements():
+    text = "必须熟悉目标检测并完成模型评估"
+    target = text.index("目标检测")
+    assess = text.index("模型评估")
+    original = {"entities": [make_span(text, "S", target, target + len("目标检测")),
+                             make_span(text, "S", assess, assess + len("模型评估"))],
+                "requirements": extract_business(text)["requirements"]}
+    corrected, changes = correct_known_skill_types(text, original)
+    assert [item["type"] for item in corrected["entities"]] == ["K", "S"]
+    assert changes == [{"start": target, "end": target + len("目标检测"), "from": "S", "to": "K"}]
+    assert original["entities"][0]["type"] == "S"
+    assert corrected["requirements"] == original["requirements"]
+    partial = {"entities": [make_span(text, "S", target, target + 2)], "requirements": []}
+    assert correct_known_skill_types(text, partial)[1] == []
 
 
 def test_three_demo_cases_keep_evidence_and_requirement_meaning():

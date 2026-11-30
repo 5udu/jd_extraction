@@ -35,6 +35,23 @@ def _prediction(document, status="ok", **metadata):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_fallback_success_is_reported_separately_from_model_success(self):
+        gold = [_skill_document("one")]
+        row = _prediction(gold[0], result_source="rules_fallback", fallback_error={"kind": "invalid_json"})
+        scores = score_predictions(gold, [row])
+        score = scores["deepseek", "zero"]
+        self.assertEqual(score["counts"], {"ok": 1})
+        self.assertEqual(score["fallback_count"], 1)
+        self.assertEqual(score["fallback_errors"], {"invalid_json": 1})
+        self.assertIn("1 份使用规则兜底", render_report(scores, dataset_name="dev"))
+
+    def test_type_corrections_are_reported(self):
+        gold = [_skill_document("one")]
+        row = _prediction(gold[0], type_corrections=[{"start": 0, "end": 6, "from": "S", "to": "K"}])
+        scores = score_predictions(gold, [row])
+        self.assertEqual(scores["deepseek", "zero"]["type_correction_count"], 1)
+        self.assertIn("1 处规则类型校正", render_report(scores, dataset_name="dev"))
+
     def test_failed_blocked_and_missing_rows_count_in_full_dataset_denominator(self):
         gold = [_skill_document(identifier) for identifier in ("ok", "failed", "blocked", "missing")]
         rows = [

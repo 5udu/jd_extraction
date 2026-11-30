@@ -8,7 +8,9 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
-from jd_extract.cli import main
+from jd_extract.cli import _extract_with_rules_fallback, main
+from jd_extract.deepseek import DeepSeekError
+from jd_extract.extraction.prompts import PROMPTS
 from jd_extract.schema import make_span
 
 
@@ -23,6 +25,149 @@ class _FakeNerExtractor:
 
 
 class CliTests(unittest.TestCase):
+    def test_output_failure_falls_back_with_source_and_usage(self):
+        usage = {"requested_model": "model", "attempts": 2, "prompt_version": "jd-extraction-v1"}
+
+        class FailedExtractor:
+            def extract(self, text):
+                raise DeepSeekError("invalid_evidence", "invalid", usage)
+
+        result = _extract_with_rules_fallback("熟悉 Python", FailedExtractor())
+        self.assertEqual(result["result_source"], "rules_fallback")
+        self.assertEqual(result["fallback_error"]["kind"], "invalid_evidence")
+        self.assertEqual(result["usage"], usage)
+        self.assertEqual(result["entities"][0]["text"], "Python")
+
+    def test_credentials_and_network_errors_do_not_trigger_fallback(self):
+        usage = {"requested_model": "model", "attempts": 0, "prompt_version": "jd-extraction-v1"}
+        for kind in ("missing_key", "invalid_key", "timeout", "network", "http_error"):
+            class FailedExtractor:
+                def extract(self, text):
+                    raise DeepSeekError(kind, "failed", usage)
+
+            with self.subTest(kind=kind), self.assertRaises(DeepSeekError):
+                _extract_with_rules_fallback("熟悉 Python", FailedExtractor())
+
+    def test_cli_retries_invalid_output_then_records_rules_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "jd.txt"
+            output = folder / "output.jsonl"
+            source.write_text("熟悉 Python", encoding="utf-8")
+            reply = {"choices": [{"finish_reason": "stop", "message": {"content": "{"}}]}
+            with (patch("jd_extract.deepseek.os.getenv", return_value="test-key"),
+                  patch("jd_extract.deepseek._post", return_value=(200, json.dumps(reply).encode()))):
+                code = main(["extract", "--engine", "deepseek", "--input", str(source),
+                             "--output", str(output), "--fallback-rules"])
+            row = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["result_source"], "rules_fallback")
+        self.assertEqual(row["fallback_error"]["kind"], "invalid_json")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["entities"][0]["text"], "Python")
+
+    def test_cli_skill_type_correction_preserves_trace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "jd.txt"
+            output = folder / "output.jsonl"
+            source.write_text("熟悉目标检测", encoding="utf-8")
+            payload = {"entities": [{"type": "S", "quote": "目标检测", "occurrence": 1}], "requirements": []}
+            reply = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]}
+            with (patch("jd_extract.deepseek.os.getenv", return_value="test-key"),
+                  patch("jd_extract.deepseek._post", return_value=(200, json.dumps(reply).encode()))):
+                code = main(["extract", "--engine", "deepseek", "--input", str(source),
+                             "--output", str(output), "--correct-skill-types"])
+            row = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(row["entities"][0]["type"], "K")
+        self.assertEqual(row["type_corrections"][0]["from"], "S")
+
+    def test_cli_rule_refinement_is_opt_in_and_uses_one_model_request(self):
+        payload = {
+            "entities": [{"type": "S", "quote": "目标检测", "occurrence": 1}],
+            "requirements": [{
+                "type": "SKILL", "quote": "熟悉目标检测", "occurrence": 1,
+                "modality": "required", "logic": "single",
+                "normalized": {"skills": ["目标检测"], "min_count": None, "open_set": False},
+            }],
+        }
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "jd.txt"
+            output = Path(directory) / "output.jsonl"
+            source.write_text("熟悉目标检测", encoding="utf-8")
+            args = ["extract", "--engine", "deepseek", "--input", str(source), "--output", str(output)]
+            with (patch("jd_extract.deepseek.os.getenv", return_value="test-key"),
+                  patch("jd_extract.deepseek._post", return_value=(200, json.dumps(reply).encode())) as post):
+                self.assertEqual(main(args), 0)
+                original = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(main([*args, "--refine-with-rules", "--correct-skill-types"]), 0)
+                refined = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(post.call_count, 2)
+
+        self.assertEqual(original["variant"], "zero")
+        self.assertEqual(original["entities"][0]["type"], "S")
+        self.assertEqual(original["requirements"][0]["modality"], "required")
+        self.assertEqual(refined["variant"], "zero-refined")
+        self.assertEqual(refined["entities"][0]["type"], "K")
+        self.assertEqual(refined["requirements"], [])
+        self.assertEqual(len(refined["type_corrections"]), 1)
+        self.assertEqual(refined["refinements"][0]["action"], "remove_unmarked_skill")
+        self.assertEqual(refined["usage"], original["usage"])
+
+    def test_cli_v3_prompt_example_passes_json_and_evidence_validation_after_empty_output(self):
+        version = "jd-extraction-v3"
+        prompt = PROMPTS[version]
+        example = prompt.split("\n输入 JSON\n", maxsplit=1)[1]
+        input_json, output_json = example.split("\n输出 JSON\n", maxsplit=1)
+        text = json.loads(input_json)["jd"]
+        replies = [
+            (200, json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode())
+            for content in ("   ", output_json)
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "jd.txt"
+            output = Path(directory) / "output.jsonl"
+            source.write_text(text, encoding="utf-8")
+            with (patch("jd_extract.deepseek.os.getenv", return_value="test-key"),
+                  patch("jd_extract.deepseek._post", side_effect=replies) as post):
+                code = main(["extract", "--engine", "deepseek", "--prompt-version", version,
+                             "--input", str(source), "--output", str(output)])
+            row = json.loads(output.read_text(encoding="utf-8"))
+
+        self.assertEqual(code, 0)
+        payload = post.call_args_list[0].args[0]
+        self.assertEqual(payload["messages"][0]["content"], prompt)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(row["prompt_version"], version)
+        self.assertEqual(row["usage"]["retry_reasons"], ["empty_output"])
+        self.assertEqual([span["start"] for span in row["entities"] if span["text"] == "Docker"],
+                         [text.index("Docker"), text.rindex("Docker")])
+        self.assertEqual([(item["text"], item["modality"], item["logic"]) for item in row["requirements"]], [
+            ("希望具备本科学历", "unspecified", "single"),
+            ("会用Rust或Go", "unspecified", "any"),
+            ("必须掌握SQL", "required", "single"),
+            ("Docker实践加分", "preferred", "single"),
+        ])
+
+    def test_train_passes_single_head_to_training(self):
+        fake_ner_module = ModuleType("jd_extract.ner")
+        calls = []
+
+        def train_experiment(data, output, **kwargs):
+            calls.append((data, output, kwargs))
+            return {"selected": kwargs["head"]}
+
+        fake_ner_module.train_experiment = train_experiment
+        with patch.dict(sys.modules, {"jd_extract.ner": fake_ner_module}), redirect_stdout(io.StringIO()):
+            code = main(["train", "--head", "crf", "--output", "unused"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[0][2]["head"], "crf")
+
     def test_help_lists_workflow_commands(self):
         output = io.StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit) as failure:

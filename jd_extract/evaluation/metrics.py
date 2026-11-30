@@ -46,6 +46,8 @@ def _score_route(documents, predictions):
     gold_requirements = predicted_requirements = matched_requirements = exact_documents = 0
     gold_evidence = predicted_evidence = matched_evidence = 0
     statuses, errors, usage, models, devices, latency = Counter(), Counter(), Counter(), set(), set(), []
+    fallback_errors = Counter()
+    type_correction_count = 0
 
     for document in documents:
         row = predictions.get(document["id"], {"status": "missing"})
@@ -53,6 +55,10 @@ def _score_route(documents, predictions):
         if status not in ("ok", "failed", "blocked", "missing"):
             raise ValueError(f"Unknown prediction status {status!r}")
         statuses[status] += 1
+        if status == "ok" and row.get("result_source") == "rules_fallback":
+            fallback_errors[(row.get("fallback_error") or {}).get("kind", "unknown")] += 1
+        if status == "ok" and isinstance(row.get("type_corrections"), list):
+            type_correction_count += len(row["type_corrections"])
         if status != "ok":
             reason = (row.get("error") or {}).get("kind", status)
             errors[reason] += 1
@@ -91,6 +97,8 @@ def _score_route(documents, predictions):
     attempted = statuses["ok"] + statuses["failed"]
     return {
         "counts": dict(statuses), "errors": dict(errors), "documents": count, "attempted": attempted,
+        "fallback_count": sum(fallback_errors.values()), "fallback_errors": dict(fallback_errors),
+        "type_correction_count": type_correction_count,
         "failure_rate": 1.0 - statuses["ok"] / count,
         "micro": _prf(gold_entities.total(), predicted_entities.total(), matched_entities.total()),
         "per_type": {

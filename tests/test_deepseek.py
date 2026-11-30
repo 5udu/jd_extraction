@@ -125,6 +125,7 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(error.kind, "invalid_evidence")
         self.assertEqual(error.attempts, 2)
         self.assertEqual(error.usage["completion_tokens"], 8)
+        self.assertEqual(error.usage["retry_reasons"], ["empty_output"])
         self.assertEqual(post.call_count, 2)
 
     @patch("jd_extract.deepseek._post")
@@ -202,6 +203,26 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(result["usage"]["temperature"], 0.5)
         self.assertEqual(result["usage"]["max_tokens"], 128)
         self.assertIsNone(result["usage"]["few_shot_examples_sha256"])
+
+    @patch("jd_extract.deepseek._post")
+    def test_experimental_prompt_is_selected_and_versioned(self, post):
+        post.return_value = _reply(_EMPTY)
+        result = DeepSeekExtractor(prompt_version="jd-extraction-v2").extract("熟悉 Python")
+        prompt = post.call_args.args[0]["messages"][0]["content"]
+        self.assertIn("实体边界和类型补充规则", prompt)
+        self.assertEqual(result["prompt_version"], "jd-extraction-v2")
+        self.assertEqual(result["usage"]["prompt_version"], "jd-extraction-v2")
+
+    @patch("jd_extract.deepseek._post")
+    def test_low_reasoning_enables_thinking_and_records_effective_settings(self, post):
+        post.return_value = _reply(_EMPTY)
+        result = DeepSeekExtractor(reasoning_effort="low").extract("熟悉 Python")
+        payload = post.call_args.args[0]
+        self.assertEqual(payload["thinking"], {"type": "enabled"})
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertNotIn("temperature", payload)
+        self.assertEqual(result["usage"]["reasoning_effort"], "low")
+        self.assertFalse(result["usage"]["temperature_applied"])
 
     @patch("jd_extract.deepseek._post")
     def test_blank_input_neither_requests_credentials_nor_sends_request(self, post):
@@ -282,7 +303,8 @@ class DeepSeekTests(unittest.TestCase):
     def test_rejects_invalid_generation_configuration(self):
         for options in ({"model": " "}, {"model": "invalid model"},
                         {"temperature": float("nan")}, {"temperature": 2.1},
-                        {"max_tokens": True}, {"max_tokens": 0}):
+                        {"max_tokens": True}, {"max_tokens": 0}, {"prompt_version": "unknown"},
+                        {"reasoning_effort": "unknown"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 DeepSeekExtractor(**options)
 

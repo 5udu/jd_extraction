@@ -68,3 +68,19 @@ def test_smoke_trains_and_reloads_without_download(monkeypatch):
         assert not list((root / "model").glob("predictions-*.jsonl"))
         for head in ("linear", "crf"):
             assert isinstance(NerExtractor(root / "model" / head, device="cpu").extract("熟悉Python"), list)
+
+
+def test_single_head_training_can_evaluate_and_reload(monkeypatch):
+    """只训练 CRF 时，选择、诊断和加载均不依赖线性头。"""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setenv("USE_TF", "0")
+    with TemporaryDirectory(prefix="smoke-head-", dir=Path.cwd()) as temp:
+        root = Path(temp)
+        result = train_experiment(root / "unused", root / "model", device="cpu", smoke=True,
+                                  head="crf", diagnose_test=True)
+        assert set(result["models"]) == {"crf"}
+        assert result["selected"] == "crf"
+        assert "test" in result["models"]["crf"]
+        assert not (root / "model" / "linear").exists()
+        assert isinstance(NerExtractor(root / "model", device="cpu").extract("熟悉Python"), list)

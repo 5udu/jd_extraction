@@ -11,7 +11,9 @@ from time import perf_counter
 from .deepseek import DeepSeekError, DeepSeekExtractor
 from .documents import read_documents, read_jsonl, write_output, write_predictions
 from .evaluation import analyze_predictions, render_report, score_predictions, write_error_analysis
-from .rules import extract_business
+from .extraction.prompts import PROMPT_VERSION, PROMPTS
+from .extraction.refinement import refine_deepseek_result
+from .rules import correct_known_skill_types, extract_business
 
 
 class ModelLoadError(RuntimeError):
@@ -33,7 +35,7 @@ def _train(args):
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     overrides = {
-        name: value for name in ("backbone", "epochs", "batch_size", "freeze_layers", "seed", "learning_rate")
+        name: value for name in ("backbone", "epochs", "batch_size", "freeze_layers", "seed", "learning_rate", "head")
         if (value := getattr(args, name)) is not None
     }
     metrics = train_experiment(args.data, args.output, device=args.device, smoke=args.smoke,
@@ -43,6 +45,36 @@ def _train(args):
 
 def _blocked(error):
     return error.kind in {"missing_key", "invalid_key"} or error.status_code in (401, 402, 403)
+
+
+def _extract_with_rules_fallback(text, extractor):
+    """模型输出无效时使用规则兜底，并保留原始调用状态。"""
+    try:
+        return {**extractor.extract(text), "result_source": "deepseek"}
+    except DeepSeekError as error:
+        if error.kind not in {"empty_output", "truncated_output", "invalid_json", "invalid_fields", "invalid_evidence"}:
+            raise
+        return {
+            **extract_business(text),
+            "result_source": "rules_fallback",
+            "fallback_error": {"kind": error.kind, "http_status": error.status_code},
+            "usage": error.usage,
+            "model": error.model,
+            "prompt_version": error.usage["prompt_version"],
+            "attempts": error.attempts,
+        }
+
+
+def _extract_llm(text, extractor, *, fallback_rules, correct_skill_types, refine_with_rules=False):
+    result = (_extract_with_rules_fallback(text, extractor) if fallback_rules else extractor.extract(text))
+    if result.get("result_source") == "rules_fallback":
+        return result
+    if refine_with_rules:
+        return refine_deepseek_result(text, result)
+    if correct_skill_types:
+        corrected, changes = correct_known_skill_types(text, result)
+        result = {**result, **corrected, "type_corrections": changes}
+    return result
 
 
 def _prediction(document, engine, variant, device, processor, previous_error=None):
@@ -99,8 +131,13 @@ def _extract(args):
         for mode in modes:
             llm = DeepSeekExtractor(prompt_mode=mode, examples=examples, timeout=args.timeout,
                                     model=args.llm_model, temperature=args.temperature,
-                                    max_tokens=args.max_tokens)
-            routes.append(("deepseek", mode, "DeepSeek API", llm.extract))
+                                    max_tokens=args.max_tokens, prompt_version=args.prompt_version,
+                                    reasoning_effort=args.reasoning_effort)
+            processor = (lambda text, extractor=llm: _extract_llm(
+                text, extractor, fallback_rules=args.fallback_rules,
+                correct_skill_types=args.correct_skill_types, refine_with_rules=args.refine_with_rules))
+            variant = f"{mode}-refined" if args.refine_with_rules else mode
+            routes.append(("deepseek", variant, "DeepSeek API", processor))
 
     rows = []
     provider_error = None
@@ -167,7 +204,7 @@ def _parser():
     prepare.add_argument("--output", default="data/local/skillspan")
     prepare.set_defaults(run=_prepare)
 
-    train = commands.add_parser("train", help="Fine-tune both heads and select by validation exact F1")
+    train = commands.add_parser("train", help="Fine-tune selected heads and select by validation exact F1")
     train.add_argument("--data", default="data/local/skillspan")
     train.add_argument("--output", default="artifacts/ner")
     train.add_argument("--backbone", help="Hugging Face model ID or a local checkpoint directory")
@@ -178,6 +215,8 @@ def _parser():
                        help="Freeze embeddings and this many bottom encoder layers if positive")
     train.add_argument("--seed", type=_nonnegative_int, help="Random seed (default: 42)")
     train.add_argument("--learning-rate", type=_positive_float, help="AdamW learning rate (default: 2e-5)")
+    train.add_argument("--head", choices=("both", "linear", "crf"), default="both",
+                       help="Train both heads or only the selected head (default: both)")
     train.add_argument("--diagnose-test", action="store_true", help="Evaluate Gold150 as a diagnostic, not for selection")
     train.add_argument("--smoke", action="store_true", help="Use a small split to validate the pipeline")
     train.set_defaults(run=_train)
@@ -194,6 +233,16 @@ def _parser():
     extract.add_argument("--llm-model", default="deepseek-flash", help="DeepSeek API model ID")
     extract.add_argument("--temperature", type=float, default=0, help="DeepSeek sampling temperature")
     extract.add_argument("--max-tokens", type=_positive_int, default=4096, help="DeepSeek maximum output tokens")
+    extract.add_argument("--prompt-version", choices=PROMPTS, default=PROMPT_VERSION,
+                         help="Versioned DeepSeek extraction prompt")
+    extract.add_argument("--reasoning-effort", choices=("none", "low", "high", "max"), default="none",
+                         help="DeepSeek thinking effort (default: none)")
+    extract.add_argument("--fallback-rules", action="store_true",
+                         help="Use rules after invalid model output, retaining the failure metadata")
+    extract.add_argument("--correct-skill-types", action="store_true",
+                         help="Correct S to K when it exactly matches a knowledge lexicon entry")
+    extract.add_argument("--refine-with-rules", action="store_true",
+                         help="Refine valid DeepSeek entities, qualifications and evidence using business rules")
     extract.set_defaults(run=_extract)
 
     evaluate = commands.add_parser("evaluate", help="Score saved predictions and generate a report")

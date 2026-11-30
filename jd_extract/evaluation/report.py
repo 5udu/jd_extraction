@@ -63,6 +63,11 @@ def render_report(scores: dict, *, dataset_name: str, prices: tuple[float, float
         if score["errors"]:
             details = "、".join(f"`{kind}` {total} 份" for kind, total in sorted(score["errors"].items()))
             lines.extend([f"未成功的记录包括 {details}。", ""])
+        if score.get("fallback_count"):
+            details = "、".join(f"`{kind}` {total} 份" for kind, total in sorted(score["fallback_errors"].items()))
+            lines.extend([f"其中 {score['fallback_count']} 份使用规则兜底，模型输出错误：{details}。", ""])
+        if score.get("type_correction_count"):
+            lines.extend([f"结果包含 {score['type_correction_count']} 处规则类型校正。", ""])
         if not score.get("attempted", 0):
             lines.extend(["本路线没有可用实测记录，分数仅反映空预测。", ""])
         if score["usage"].get("responses_with_usage"):

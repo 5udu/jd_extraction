@@ -59,6 +59,8 @@ python -m jd_extract evaluate --gold data/test.jsonl --predictions artifacts/tes
 
 两个模型头使用同一数据及预算，按 Silver 验证集严格实体 F1 选择。默认不评估 Gold150；如需用于历史诊断，可在训练命令中显式加入 `--diagnose-test`。Gold150 参与过上游指南制定和本项目多轮诊断，并非未触碰的最终测试集。
 
+如只需试验单个模型头，可在训练命令中加入 `--head crf` 或 `--head linear`；不指定时仍训练两个头。训练按验证集 F1 保存各头最佳轮次，并在已训练的头中选择模型。五轮 CRF 的公开验证和业务开发集结果见[后续实验](docs/refactor-experiment.md#全量微调五轮的后续实验)。
+
 ## LLM 抽取
 
 在已配置 `DEEPSEEK_API_KEY` 的进程环境中运行，真实调用会产生费用；不需要将密钥写入仓库或命令历史。
@@ -67,9 +69,19 @@ python -m jd_extract evaluate --gold data/test.jsonl --predictions artifacts/tes
 python -m jd_extract extract --engine deepseek --prompt both --input data/demo.jsonl --output artifacts/demo-deepseek.jsonl
 ```
 
-可用 `--llm-model`、`--timeout`、`--temperature` 和 `--max-tokens` 调整调用；默认使用 `deepseek-flash`。少样本示例来自业务开发集。API 输出必须通过结构及原文证据校验；校验通过不等于语义一定正确。测试通过模拟 HTTP 运行，不依赖真实 API。
+可用 `--llm-model`、`--timeout`、`--temperature` 和 `--max-tokens` 调整调用。默认使用 `deepseek-flash`。调用使用 `response_format={"type":"json_object"}` 开启 DeepSeek JSON 模式，程序继续校验业务字段和原文证据。自动化测试使用模拟 HTTP 响应。
 
-预测记录包含提示词版本、温度、输出上限与少样本消息哈希；`invalid_json`、`invalid_fields` 和 `invalid_evidence` 分别表示 JSON、字段及证据错误。历史报告中的 `invalid_output` 是重构前较粗的分类，不能与新类别直接比较。
+预测记录包含提示词版本、温度、输出上限、少样本消息哈希与重试原因。`invalid_json`、`invalid_fields` 和 `invalid_evidence` 分别表示 JSON、字段及证据错误。历史报告中的 `invalid_output` 合并了多种输出错误。
+
+使用 `--prompt-version jd-extraction-v3` 试用新版提示词，重点验证条件强度和技能分组。`--prompt zero` 使用内置示例，`--prompt few` 额外发送来自开发集的少样本示例。
+
+`--reasoning-effort low` 开启 Low 思考，此时温度不生效。`--correct-skill-types` 对词表区间完全匹配的 S 类实体做可追踪的类型校正。`--fallback-rules` 在模型输出校验失败后使用规则兜底并记录来源。对照命令与历史结果见 [DeepSeek 优化实验](docs/llm-optimization.md)。
+
+使用 `--refine-with-rules` 在模型输出通过校验后复核实体、条件强度和原文证据。该选项包含词表类型校正，记录每处改动，并将路线标记为 `few-refined` 或 `zero-refined`。在同一批历史少样本预测上离线回放，严格实体 F1 从 86.38% 提升至 87.32%，条件语义 F1 从 65.69% 提升至 85.39%。[复现命令与结果](docs/llm-optimization.md#llm-结果的规则复核)
+
+```powershell
+python -m jd_extract extract --engine deepseek --prompt few --refine-with-rules --input data/demo.jsonl --output artifacts/demo-deepseek-refined.jsonl
+```
 
 ## 评测口径与局限
 

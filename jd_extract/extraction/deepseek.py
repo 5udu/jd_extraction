@@ -8,7 +8,7 @@ import os
 import time
 
 from ..schema import validate_result
-from .prompts import PROMPT_VERSION, SYSTEM_PROMPT
+from .prompts import PROMPT_VERSION, PROMPTS
 
 
 MODEL = "deepseek-flash"
@@ -156,15 +156,19 @@ def _post(payload, key, timeout):
         connection.close()
 
 
-def _new_usage(model=MODEL, *, temperature=0, max_tokens=4096, examples_hash=None):
+def _new_usage(model=MODEL, *, temperature=0, max_tokens=4096, examples_hash=None,
+               prompt_version=PROMPT_VERSION, reasoning_effort="none"):
     return {
         "model": model,
         "requested_model": model,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "temperature": temperature,
+        "temperature_applied": reasoning_effort == "none",
+        "reasoning_effort": reasoning_effort,
         "max_tokens": max_tokens,
         "few_shot_examples_sha256": examples_hash,
         "attempt_max_tokens": [],
+        "retry_reasons": [],
         "response_models": [],
         "attempts": 0,
         "responses_with_usage": 0,
@@ -233,6 +237,8 @@ class DeepSeekExtractor:
         model: DeepSeek API 模型标识。
         temperature: 生成温度。
         max_tokens: 首次生成的最大 token 数，截断重试时加倍。
+        prompt_version: 已注册的提示词版本。
+        reasoning_effort: 思考强度，none 表示关闭思考。
 
     Raises:
         ValueError: 配置不合法或缺少少样本示例。
@@ -240,7 +246,8 @@ class DeepSeekExtractor:
 
     def __init__(self, prompt_mode: str = "zero", examples: list[dict] | None = None,
                  timeout: float = 45, *, model: str = MODEL, temperature: float = 0,
-                 max_tokens: int = 4096):
+                 max_tokens: int = 4096, prompt_version: str = PROMPT_VERSION,
+                 reasoning_effort: str = "none"):
         if prompt_mode not in ("zero", "few"):
             raise ValueError("prompt_mode must be zero or few")
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
@@ -254,25 +261,30 @@ class DeepSeekExtractor:
             raise ValueError("max_tokens must be a positive integer")
         if prompt_mode == "few" and not examples:
             raise ValueError("few-shot mode requires labeled examples")
+        if not isinstance(prompt_version, str) or prompt_version not in PROMPTS:
+            raise ValueError("unknown prompt_version")
+        if reasoning_effort not in ("none", "low", "high", "max"):
+            raise ValueError("invalid reasoning_effort")
 
         self.prompt_mode = prompt_mode
         self.timeout = timeout
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.prompt_version = prompt_version
+        self.reasoning_effort = reasoning_effort
         self._examples = _example_messages(examples) if prompt_mode == "few" else []
         # 对实际发送的示例消息计算哈希，以便比较实验而无需记录原文。
         serialized_examples = json.dumps(self._examples, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         self._examples_hash = hashlib.sha256(serialized_examples.encode("utf-8")).hexdigest() if self._examples else None
 
     def _attempt(self, text, key, usage, previous_kind):
-        system_prompt = SYSTEM_PROMPT
+        system_prompt = PROMPTS[self.prompt_version]
         if previous_kind in _RETRY_GUIDANCE:
             system_prompt += "\n" + _RETRY_GUIDANCE[previous_kind]
         payload = {
             "model": self.model,
-            "thinking": {"type": "disabled"},
-            "temperature": self.temperature,
+            "thinking": {"type": "disabled" if self.reasoning_effort == "none" else "enabled"},
             "stream": False,
             "response_format": {"type": "json_object"},
             "max_tokens": self.max_tokens * 2 if previous_kind == "truncated_output" else self.max_tokens,
@@ -282,6 +294,10 @@ class DeepSeekExtractor:
                 {"role": "user", "content": _dump_json({"jd": text})},
             ],
         }
+        if self.reasoning_effort == "none":
+            payload["temperature"] = self.temperature
+        else:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         usage["attempts"] += 1
         usage["attempt_max_tokens"].append(payload["max_tokens"])
@@ -327,10 +343,11 @@ class DeepSeekExtractor:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
         usage = _new_usage(self.model, temperature=self.temperature, max_tokens=self.max_tokens,
-                           examples_hash=self._examples_hash)
+                           examples_hash=self._examples_hash, prompt_version=self.prompt_version,
+                           reasoning_effort=self.reasoning_effort)
         if not text.strip():
             return {"entities": [], "requirements": [], "usage": usage,
-                    "model": self.model, "prompt_version": PROMPT_VERSION, "attempts": 0}
+                    "model": self.model, "prompt_version": self.prompt_version, "attempts": 0}
         key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if not key:
             raise DeepSeekError("missing_key", "DEEPSEEK_API_KEY is not set.", usage)
@@ -342,10 +359,11 @@ class DeepSeekExtractor:
             try:
                 result = self._attempt(text, key, usage, previous_kind)
                 return {**result, "usage": usage, "model": self.model,
-                        "prompt_version": PROMPT_VERSION, "attempts": usage["attempts"]}
+                        "prompt_version": self.prompt_version, "attempts": usage["attempts"]}
             except _AttemptError as error:
                 if attempt or not error.retryable:
                     raise DeepSeekError(error.kind, str(error), usage, status_code=error.status_code) from None
                 previous_kind = error.kind
+                usage["retry_reasons"].append(previous_kind)
                 if previous_kind in {"http_error", "network", "timeout", "interrupted"}:
                     time.sleep(0.5)
